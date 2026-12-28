@@ -119,13 +119,7 @@ pub fn socket_path() -> PathBuf {
     if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
         return PathBuf::from(dir).join("spacemux.sock");
     }
-    let uid = Command::new("id")
-        .arg("-u")
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(0);
+    let uid = current_uid();
     PathBuf::from(format!("/tmp/spacemux-{uid}/spacemux.sock"))
 }
 
@@ -326,6 +320,7 @@ impl Daemon {
                 Ok(json!({"detached": true}))
             }
             "new_tab" | "new-tab" => self.new_tab(&session, params),
+            "close_tab" | "close-tab" => self.close_tab(&session, params),
             "select_tab" | "select-tab" => self.select_tab(&session, params),
             "zoom" => {
                 let s = self.session_mut(&session)?;
@@ -1085,6 +1080,30 @@ impl Daemon {
         Ok(json!({"active": s.active, "name": s.tabs[s.active].name}))
     }
 
+    fn close_tab(&mut self, session: &str, params: &Value) -> Result<Value> {
+        let s = self.session_mut(session)?;
+        let index = match params.get("index").and_then(|v| v.as_u64()) {
+            Some(i) => i as usize,
+            None => s.active,
+        };
+        if index >= s.tabs.len() {
+            bail!("no tab {index}");
+        }
+        if s.tabs.len() == 1 {
+            bail!("cannot close the last tab; close the session instead");
+        }
+        let tab = s.tabs.remove(index);
+        if s.active > index || s.active >= s.tabs.len() {
+            s.active = s.active.saturating_sub(1);
+        }
+        let active = s.active;
+        let panes = tab.root.map(|r| r.panes()).unwrap_or_default();
+        for id in &panes {
+            self.drop_pane(*id);
+        }
+        Ok(json!({"closed": tab.name, "panes": panes, "active": active}))
+    }
+
     fn set_mode(&mut self, session: &str, params: &Value) -> Result<Value> {
         let mode = match params
             .get("mode")
@@ -1760,35 +1779,37 @@ pub fn query_remote(host: &RemoteHost) -> Result<Value> {
     }
     if host.kind == "tcp" {
         let mut stream = std::net::TcpStream::connect(&host.target)?;
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
+        stream.set_write_timeout(Some(std::time::Duration::from_secs(10)))?;
         let token = if let Some(token_file) = &host.token_file {
             fs::read_to_string(token_file)?.trim().to_string()
         } else {
             String::new()
         };
+        crate::tcp::validate_token(&token)?;
         writeln!(stream, "{}", json!({"token": token}))?;
         writeln!(stream, "{req}")?;
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
         reader.read_line(&mut line)?;
         let v: Value = serde_json::from_str(&line)?;
+        if v.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+            bail!(
+                "{}",
+                v.get("error")
+                    .and_then(|e| e.as_str())
+                    .unwrap_or("remote request failed")
+            );
+        }
         return Ok(v.get("result").cloned().unwrap_or(v));
     }
     bail!("unknown remote kind {}", host.kind)
 }
 
-pub fn serve(listener: UnixListener, tcp: Option<(std::net::TcpListener, String)>) -> Result<()> {
+pub fn serve(listener: UnixListener, tcp: Option<crate::tcp::TcpConfig>) -> Result<()> {
     let daemon = Arc::new(Mutex::new(Daemon::new()));
-    if let Some((tcp_listener, token)) = tcp {
-        let daemon = Arc::clone(&daemon);
-        std::thread::spawn(move || {
-            for stream in tcp_listener.incoming().flatten() {
-                let daemon = Arc::clone(&daemon);
-                let token = token.clone();
-                std::thread::spawn(move || {
-                    let _ = handle_tcp(stream, daemon, &token);
-                });
-            }
-        });
+    if let Some(tcp) = tcp {
+        crate::tcp::start(tcp, Arc::clone(&daemon))?;
     }
     for stream in listener.incoming() {
         let stream = stream?;
@@ -1817,31 +1838,7 @@ fn handle_unix(stream: UnixStream, daemon: Arc<Mutex<Daemon>>) -> Result<()> {
     Ok(())
 }
 
-fn handle_tcp(stream: std::net::TcpStream, daemon: Arc<Mutex<Daemon>>, token: &str) -> Result<()> {
-    let mut writer = stream.try_clone()?;
-    let mut reader = BufReader::new(stream);
-    let mut first = String::new();
-    reader.read_line(&mut first)?;
-    let ok = serde_json::from_str::<Value>(&first)
-        .ok()
-        .and_then(|v| v.get("token").and_then(|t| t.as_str()).map(|t| t == token))
-        .unwrap_or(false);
-    if !ok {
-        writeln!(writer, "{}", json!({"ok": false, "error": "unauthorized"}))?;
-        return Ok(());
-    }
-    for line in reader.lines() {
-        let line = line?;
-        let (reply, shutdown) = dispatch_line(&line, &daemon);
-        writeln!(writer, "{reply}")?;
-        if shutdown {
-            std::process::exit(0);
-        }
-    }
-    Ok(())
-}
-
-fn dispatch_line(line: &str, daemon: &Arc<Mutex<Daemon>>) -> (String, bool) {
+pub(crate) fn dispatch_line(line: &str, daemon: &Arc<Mutex<Daemon>>) -> (String, bool) {
     let Ok(req) = serde_json::from_str::<Value>(line) else {
         return (
             json!({"ok": false, "error": "invalid json"}).to_string(),
@@ -1851,8 +1848,15 @@ fn dispatch_line(line: &str, daemon: &Arc<Mutex<Daemon>>) -> (String, bool) {
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or(json!({}));
-    let mut guard = daemon.lock().unwrap();
-    match guard.handle(method, &params) {
+    let mut guard = daemon.lock().unwrap_or_else(|poisoned| {
+        daemon.clear_poison();
+        poisoned.into_inner()
+    });
+    let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        guard.handle(method, &params)
+    }))
+    .unwrap_or_else(|_| Err(anyhow!("internal error while handling {method}")));
+    match handled {
         Ok(result) => (
             json!({"id": id, "ok": true, "result": result}).to_string(),
             method == "shutdown",
@@ -1864,15 +1868,233 @@ fn dispatch_line(line: &str, daemon: &Arc<Mutex<Daemon>>) -> (String, bool) {
     }
 }
 
-pub fn bind_socket(path: &Path) -> Result<UnixListener> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+fn current_uid() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
     }
-    if path.exists() {
+    // SAFETY: geteuid takes no arguments, has no preconditions, and cannot fail.
+    unsafe { geteuid() }
+}
+
+fn socket_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
+fn check_owner(path: &Path, owner: u32, expected: u32) -> Result<()> {
+    if owner != expected {
+        bail!(
+            "unsafe socket path {}: owned by uid {}, expected uid {}",
+            path.display(),
+            owner,
+            expected
+        );
+    }
+    Ok(())
+}
+
+fn owned_socket_dir(dir: &Path) -> Result<fs::Metadata> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() {
+        bail!(
+            "unsafe socket directory {}: refusing to use a symlink",
+            dir.display()
+        );
+    }
+    if !meta.is_dir() {
+        bail!("unsafe socket directory {}: not a directory", dir.display());
+    }
+    check_owner(dir, meta.uid(), current_uid())?;
+    Ok(meta)
+}
+
+pub fn verify_socket_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = owned_socket_dir(dir)?;
+    let mode = meta.mode() & 0o7777;
+    if mode != 0o700 {
+        bail!(
+            "unsafe socket directory {}: mode {:o}, expected 0700; use a private directory owned by you",
+            dir.display(),
+            mode
+        );
+    }
+    Ok(())
+}
+
+fn verify_existing_socket(path: &Path, require_private: bool) -> Result<bool> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.file_type().is_socket() {
+                bail!("unsafe socket path {}: not a Unix socket", path.display());
+            }
+            check_owner(path, meta.uid(), current_uid())?;
+            if require_private && meta.mode() & 0o7777 != 0o600 {
+                bail!(
+                    "unsafe socket {}: mode {:o}, expected 0600",
+                    path.display(),
+                    meta.mode() & 0o7777
+                );
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub fn verify_client_socket(path: &Path) -> Result<()> {
+    verify_socket_dir(socket_dir(path))?;
+    verify_existing_socket(path, true)?;
+    Ok(())
+}
+
+fn secure_socket_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let before = owned_socket_dir(dir)?;
+    if before.mode() & 0o7777 != 0o700 {
+        let file = fs::File::open(dir)?;
+        let opened = file.metadata()?;
+        if !opened.is_dir() || opened.dev() != before.dev() || opened.ino() != before.ino() {
+            bail!(
+                "socket directory {} changed while checking it",
+                dir.display()
+            );
+        }
+        check_owner(dir, opened.uid(), current_uid())?;
+        file.set_permissions(fs::Permissions::from_mode(0o700))?;
+    }
+    verify_socket_dir(dir)
+}
+
+pub fn bind_socket(path: &Path) -> Result<UnixListener> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let parent = socket_dir(path);
+    match fs::symlink_metadata(parent) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
+        }
+        Err(e) => return Err(e.into()),
+    }
+    secure_socket_dir(parent)?;
+    if verify_existing_socket(path, false)? {
         if UnixStream::connect(path).is_ok() {
             bail!("daemon already running at {}", path.display());
         }
-        let _ = fs::remove_file(path);
+        fs::remove_file(path)?;
     }
-    Ok(UnixListener::bind(path)?)
+    let listener = UnixListener::bind(path)?;
+    // The parent directory is private, so other users cannot reach the socket
+    // between binding and setting its permissions.
+    if let Err(e) = fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
+        let _ = fs::remove_file(path);
+        return Err(e.into());
+    }
+    Ok(listener)
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+    #[test]
+    fn socket_and_directory_are_private_and_owned() {
+        let dir = tempfile::Builder::new()
+            .prefix("smx")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let private = dir.path().join("nested").join("private");
+        let path = private.join("s.sock");
+        let listener = bind_socket(&path).unwrap();
+        let dm = fs::symlink_metadata(&private).unwrap();
+        let sm = fs::symlink_metadata(&path).unwrap();
+        assert_eq!(dm.mode() & 0o7777, 0o700);
+        assert_eq!(sm.mode() & 0o7777, 0o600);
+        assert_eq!(dm.uid(), current_uid());
+        assert_eq!(sm.uid(), current_uid());
+        verify_client_socket(&path).unwrap();
+        assert!(
+            bind_socket(&path).is_err(),
+            "must not replace a live daemon"
+        );
+
+        let other = current_uid().wrapping_add(1);
+        assert!(check_owner(&private, dm.uid(), other).is_err());
+        if current_uid() != 0 {
+            let err = verify_socket_dir(Path::new("/")).unwrap_err().to_string();
+            assert!(err.contains("owned by uid"), "{err}");
+        }
+
+        drop(listener);
+        let rebound = bind_socket(&path).unwrap();
+        drop(rebound);
+    }
+
+    #[test]
+    fn refuses_insecure_or_symlinked_socket_paths() {
+        let dir = tempfile::Builder::new()
+            .prefix("smx")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let open = dir.path().join("open");
+        fs::create_dir(&open).unwrap();
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
+        let err = verify_client_socket(&open.join("s.sock"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("expected 0700"), "{err}");
+        let tightened = bind_socket(&open.join("s.sock")).unwrap();
+        assert_eq!(fs::metadata(&open).unwrap().mode() & 0o7777, 0o700);
+        assert_eq!(
+            fs::symlink_metadata(open.join("s.sock")).unwrap().mode() & 0o7777,
+            0o600
+        );
+        drop(tightened);
+
+        if current_uid() != 0 {
+            let err = bind_socket(Path::new("/spacemux-unowned-test.sock"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("owned by uid"), "{err}");
+            assert!(!Path::new("/spacemux-unowned-test.sock").exists());
+        }
+
+        let private = dir.path().join("private");
+        fs::create_dir(&private).unwrap();
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+        let link = dir.path().join("link");
+        symlink(&private, &link).unwrap();
+        let err = bind_socket(&link.join("s.sock")).unwrap_err().to_string();
+        assert!(err.contains("symlink"), "{err}");
+        assert!(verify_client_socket(&link.join("s.sock")).is_err());
+
+        let file = private.join("file");
+        fs::write(&file, "keep").unwrap();
+        assert!(bind_socket(&file).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "keep");
+
+        let sock_link = private.join("linked.sock");
+        symlink(private.join("missing"), &sock_link).unwrap();
+        assert!(bind_socket(&sock_link).is_err());
+        assert!(
+            fs::symlink_metadata(&sock_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        let path = private.join("s.sock");
+        let _listener = bind_socket(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(verify_client_socket(&path).is_err());
+    }
 }

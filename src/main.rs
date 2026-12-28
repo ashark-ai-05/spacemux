@@ -4,13 +4,13 @@ mod config;
 mod daemon;
 mod layout;
 mod pane;
+mod tcp;
 mod tui;
 
 use anyhow::{Result, anyhow};
 use clap::{Parser, Subcommand};
 use client::{call, ensure_daemon};
 use serde_json::{Value, json};
-use std::fs;
 use std::io::{self, Read};
 
 #[derive(Parser)]
@@ -31,11 +31,21 @@ struct Cli {
 enum Commands {
     /// Run the daemon in the foreground
     Daemon {
-        /// Optional TCP listen address, requires --token-file
-        #[arg(long)]
+        /// Enable TCP control (requires --token-file).
+        /// Defaults to 127.0.0.1:7878; a bare port also binds to 127.0.0.1.
+        #[arg(
+            long,
+            num_args = 0..=1,
+            default_missing_value = "127.0.0.1:7878",
+            value_name = "ADDR"
+        )]
         listen: Option<String>,
+        /// File containing a TCP token of at least 32 characters
         #[arg(long)]
         token_file: Option<String>,
+        /// Allow TCP to bind to a non-loopback address (unencrypted)
+        #[arg(long, requires = "listen")]
+        allow_non_loopback: bool,
     },
     /// Start the daemon in the background
     Start,
@@ -153,13 +163,15 @@ enum Commands {
         #[arg(long, default_value_t = 0)]
         output_tokens: u64,
     },
-    /// Send one JSON-RPC request and print the reply
+    /// Send one JSON control request and print the reply
     Rpc {
         request: Option<String>,
     },
     /// Stop the daemon
     Shutdown,
     NewTab,
+    /// Close the active tab and its panes
+    CloseTab,
 }
 
 #[derive(Subcommand)]
@@ -212,18 +224,14 @@ fn main() -> Result<()> {
             let _ = call("new-session", json!({"name": session, "session": session}));
             tui::attach(&session)
         }
-        Some(Commands::Daemon { listen, token_file }) => {
+        Some(Commands::Daemon {
+            listen,
+            token_file,
+            allow_non_loopback,
+        }) => {
+            let tcp = tcp::prepare(listen.as_deref(), token_file.as_deref(), allow_non_loopback)?;
             let path = daemon::socket_path();
             let listener = daemon::bind_socket(&path)?;
-            let tcp = match listen {
-                Some(addr) => {
-                    let token_file =
-                        token_file.ok_or_else(|| anyhow!("--listen requires --token-file"))?;
-                    let token = fs::read_to_string(token_file)?.trim().to_string();
-                    Some((std::net::TcpListener::bind(addr)?, token))
-                }
-                None => None,
-            };
             daemon::serve(listener, tcp)
         }
         Some(Commands::Start) => {
@@ -362,6 +370,7 @@ fn dispatch(session: &str, command: Commands) -> Result<Value> {
         }
         Commands::Shutdown => call("shutdown", json!({})),
         Commands::NewTab => call("new-tab", json!({"session": session})),
+        Commands::CloseTab => call("close-tab", json!({"session": session})),
         Commands::Daemon { .. } | Commands::Start | Commands::Attach { .. } => unreachable!(),
     }
 }

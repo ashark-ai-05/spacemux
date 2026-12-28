@@ -337,7 +337,19 @@ pub fn find_urls(text: &str) -> Vec<String> {
 
 pub fn fetch_web(url: &str) -> WebPane {
     let output = Command::new("curl")
-        .args(["-fsSL", "--max-time", "6", "--max-filesize", "2000000", url])
+        .args([
+            "-fsSL",
+            "--proto",
+            "=http,https",
+            "--proto-redir",
+            "=http,https",
+            "--max-time",
+            "6",
+            "--max-filesize",
+            "2000000",
+            "--url",
+            url,
+        ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output();
