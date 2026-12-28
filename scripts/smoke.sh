@@ -4,7 +4,7 @@
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-if [ -z "$SPACEMUX_BIN" ]; then
+if [ -z "${SPACEMUX_BIN:-}" ]; then
   SPACEMUX_BIN="$root/target/debug/spacemux"
 fi
 export SPACEMUX_BIN
