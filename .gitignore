@@ -1,3 +1,7 @@
 /target
 **/*.rs.bk
 .DS_Store
+**/node_modules
+/desktop/ui/dist
+/desktop/src-tauri/target
+/desktop/src-tauri/gen

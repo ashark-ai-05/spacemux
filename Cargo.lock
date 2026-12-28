@@ -1488,8 +1488,10 @@ name = "spacemux"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "clap",
  "crossterm",
+ "getrandom 0.4.4",
  "portable-pty",
  "ratatui",
  "regex",
@@ -1498,6 +1500,7 @@ dependencies = [
  "tempfile",
  "toml",
  "vt100",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

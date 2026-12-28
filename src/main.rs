@@ -1,11 +1,4 @@
-mod agent;
-mod client;
-mod config;
-mod daemon;
-mod layout;
-mod pane;
-mod tcp;
-mod tui;
+use spacemux::{client, daemon, tcp, tui};
 
 use anyhow::{Result, anyhow};
 use clap::{Parser, Subcommand};
@@ -231,8 +224,15 @@ fn main() -> Result<()> {
         }) => {
             let tcp = tcp::prepare(listen.as_deref(), token_file.as_deref(), allow_non_loopback)?;
             let path = daemon::socket_path();
-            let listener = daemon::bind_socket(&path)?;
-            daemon::serve(listener, tcp)
+            #[cfg(unix)]
+            {
+                let listener = daemon::bind_socket(&path)?;
+                daemon::serve(listener, tcp)
+            }
+            #[cfg(windows)]
+            {
+                spacemux::ipc::serve_loopback(&path, tcp)
+            }
         }
         Some(Commands::Start) => {
             ensure_daemon()?;

@@ -1,0 +1,10 @@
+{
+  "identifier": "main",
+  "description": "Only the spacemux workspace UI may listen to application events.",
+  "webviews": [
+    "main"
+  ],
+  "permissions": [
+    "core:event:default"
+  ]
+}

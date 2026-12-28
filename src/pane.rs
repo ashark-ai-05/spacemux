@@ -24,6 +24,8 @@ pub enum PaneKind {
 pub struct SharedScreen {
     pub parser: vt100::Parser,
     pub raw: Vec<u8>,
+    /// Total number of bytes received, used as a cursor for incremental reads.
+    pub total: u64,
     pub last_output: Instant,
     pub exited: bool,
     pub exit_code: Option<u32>,
@@ -38,6 +40,7 @@ impl SharedScreen {
                 2000,
             ),
             raw: Vec::new(),
+            total: 0,
             last_output: Instant::now(),
             exited: false,
             exit_code: None,
@@ -47,6 +50,7 @@ impl SharedScreen {
     fn push(&mut self, bytes: &[u8]) {
         self.parser.process(bytes);
         self.raw.extend_from_slice(bytes);
+        self.total += bytes.len() as u64;
         const CAP: usize = 256 * 1024;
         if self.raw.len() > CAP {
             let drop = self.raw.len() - CAP;
@@ -77,12 +81,22 @@ impl PtyPane {
             })
             .context("open pty")?;
         let mut cmd = if let Some(command) = command {
-            let mut c = CommandBuilder::new("sh");
-            c.arg("-lc");
-            c.arg(command);
+            let shell = crate::platform::command_shell(command);
+            let mut c = CommandBuilder::new(shell.program);
+            c.args(shell.args);
             c
         } else {
-            CommandBuilder::new_default_prog()
+            #[cfg(windows)]
+            {
+                CommandBuilder::new(crate::platform::interactive_shell())
+            }
+            #[cfg(not(windows))]
+            {
+                // Preserve portable-pty's login-shell behavior on Unix.
+                let mut c = CommandBuilder::new_default_prog();
+                c.env("SHELL", crate::platform::interactive_shell());
+                c
+            }
         };
         cmd.cwd(cwd);
         cmd.env("TERM", "xterm-256color");
@@ -399,26 +413,12 @@ pub fn html_to_text(html: &str) -> Vec<String> {
         .collect()
 }
 
-pub fn open_url(url: &str) -> Result<String> {
-    let program = if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
-    // Do not require a display for the command to be recorded; spawn best-effort.
-    let spawned = Command::new(program)
-        .arg(url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
-    match spawned {
-        Ok(_) => Ok(format!("{program} {url}")),
-        Err(_) => Ok(format!("would run: {program} {url}")),
-    }
-}
+pub use crate::platform::open_url;
 
 fn process_cwd(pid: u32) -> Option<PathBuf> {
+    if cfg!(windows) {
+        return None;
+    }
     let linux = PathBuf::from(format!("/proc/{pid}/cwd"));
     if let Ok(path) = std::fs::read_link(linux) {
         return Some(path);
@@ -436,25 +436,7 @@ pub fn process_tree(root: Option<u32>) -> String {
     let Some(root) = root else {
         return String::new();
     };
-    let out = Command::new("ps")
-        .args(["-axo", "pid=,ppid=,command="])
-        .output();
-    let Ok(out) = out else {
-        return String::new();
-    };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut rows: Vec<(u32, u32, String)> = Vec::new();
-    for line in text.lines() {
-        let mut parts = line.split_whitespace();
-        let Some(pid) = parts.next().and_then(|s| s.parse().ok()) else {
-            continue;
-        };
-        let Some(ppid) = parts.next().and_then(|s| s.parse().ok()) else {
-            continue;
-        };
-        let cmd = parts.collect::<Vec<_>>().join(" ");
-        rows.push((pid, ppid, cmd));
-    }
+    let rows = process_rows();
     let mut want = vec![root];
     let mut found = Vec::new();
     let mut i = 0;
@@ -475,10 +457,52 @@ pub fn process_tree(root: Option<u32>) -> String {
     found.join("\n")
 }
 
+pub fn process_rows() -> Vec<(u32, u32, String)> {
+    #[cfg(windows)]
+    {
+        crate::platform::windows_processes()
+    }
+    #[cfg(not(windows))]
+    {
+        let out = Command::new("ps")
+            .args(["-axo", "pid=,ppid=,command="])
+            .output();
+        let Ok(out) = out else {
+            return Vec::new();
+        };
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut rows = Vec::new();
+        for line in text.lines() {
+            let mut parts = line.split_whitespace();
+            let Some(pid) = parts.next().and_then(|s| s.parse().ok()) else {
+                continue;
+            };
+            let Some(ppid) = parts.next().and_then(|s| s.parse().ok()) else {
+                continue;
+            };
+            rows.push((pid, ppid, parts.collect::<Vec<_>>().join(" ")));
+        }
+        rows
+    }
+}
+
+pub fn process_ids(root: u32, rows: &[(u32, u32, String)]) -> Vec<u32> {
+    let mut want = vec![root];
+    let mut i = 0;
+    while i < want.len() {
+        let pid = want[i];
+        i += 1;
+        for (child, ppid, _) in rows {
+            if *ppid == pid && !want.contains(child) {
+                want.push(*child);
+            }
+        }
+    }
+    want
+}
+
 pub fn run_external_component(command: &str, cwd: &Path) -> Result<Vec<String>> {
-    let mut child = Command::new("sh")
-        .arg("-lc")
-        .arg(command)
+    let mut child = crate::platform::shell_command(command)
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

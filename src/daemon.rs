@@ -12,11 +12,15 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+#[path = "desktop.rs"]
+mod desktop;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -75,6 +79,7 @@ pub struct Daemon {
     pub remotes: Vec<RemoteHost>,
     pub connections: Vec<(PaneId, PaneId)>,
     pub home: PathBuf,
+    pub web_pairs: HashMap<PaneId, desktop::WebPair>,
     pub cols: u16,
     pub rows: u16,
 }
@@ -91,6 +96,10 @@ struct SnapPane {
     url: Option<String>,
     scrollback: String,
     floating: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    paired_shell: Option<PaneId>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    show_shell: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,21 +125,41 @@ pub fn socket_path() -> PathBuf {
     if let Ok(p) = std::env::var("SPACEMUX_SOCKET") {
         return PathBuf::from(p);
     }
-    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
-        return PathBuf::from(dir).join("spacemux.sock");
+    #[cfg(windows)]
+    {
+        crate::ipc::windows_default_dir().join("daemon.json")
     }
-    let uid = current_uid();
-    PathBuf::from(format!("/tmp/spacemux-{uid}/spacemux.sock"))
+    #[cfg(unix)]
+    {
+        if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
+            return PathBuf::from(dir).join("spacemux.sock");
+        }
+        let uid = current_uid();
+        PathBuf::from(format!("/tmp/spacemux-{uid}/spacemux.sock"))
+    }
 }
 
 pub fn data_home() -> PathBuf {
     if let Ok(p) = std::env::var("SPACEMUX_HOME") {
         return PathBuf::from(p);
     }
-    if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home).join(".local/share/spacemux");
+    #[cfg(windows)]
+    {
+        crate::ipc::windows_default_dir()
     }
-    PathBuf::from("/tmp/spacemux-data")
+    #[cfg(unix)]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(".local/share/spacemux");
+        }
+        PathBuf::from("/tmp/spacemux-data")
+    }
+}
+
+impl Default for Daemon {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 fn now() -> u64 {
@@ -154,6 +183,7 @@ impl Daemon {
             remotes,
             connections: Vec::new(),
             home,
+            web_pairs: HashMap::new(),
             cols: 120,
             rows: 36,
         }
@@ -423,6 +453,16 @@ impl Daemon {
                 Ok(json!({"costs": self.costs}))
             }
             "shutdown" => Ok(json!({"shutdown": true})),
+            "desktop_attach"
+            | "desktop_add_shell"
+            | "desktop_view"
+            | "desktop_open_web"
+            | "desktop_flip_web"
+            | "desktop_navigate_web"
+            | "pty_input"
+            | "pty_resize"
+            | "pty_poll"
+            | "listening_ports" => self.desktop_handle(method, &session, params),
             other => bail!("unknown method {other}"),
         }
     }
@@ -566,6 +606,9 @@ impl Daemon {
     }
 
     fn drop_pane(&mut self, id: PaneId) {
+        if let Some(pair) = self.web_pairs.remove(&id) {
+            self.drop_pane(pair.shell);
+        }
         if let Some(mut pane) = self.panes.remove(&id)
             && let PaneBody::Shell(pty) = &mut pane.body
         {
@@ -649,26 +692,35 @@ impl Daemon {
             });
             if let Some(root) = &tab.root {
                 for id in root.panes() {
-                    if let Some(p) = self.panes.get(&id) {
-                        let (command, component, arg, url) = match &p.body {
-                            PaneBody::Shell(pty) => (Some(pty.command.clone()), None, None, None),
-                            PaneBody::Component(c) => {
-                                (None, Some(c.name.clone()), c.arg.clone(), None)
-                            }
-                            PaneBody::Web(w) => (None, None, None, Some(w.url.clone())),
-                        };
-                        panes.push(SnapPane {
-                            id,
-                            kind: p.kind,
-                            title: p.title.clone(),
-                            cwd: p.cwd_now().display().to_string(),
-                            command,
-                            component,
-                            arg,
-                            url,
-                            scrollback: p.scrollback_text(),
-                            floating: p.floating,
-                        });
+                    let pair = self.web_pairs.get(&id).cloned();
+                    let saved_ids = std::iter::once(id).chain(pair.as_ref().map(|p| p.shell));
+                    for saved_id in saved_ids {
+                        if let Some(p) = self.panes.get(&saved_id) {
+                            let id = saved_id;
+                            let (command, component, arg, url) = match &p.body {
+                                PaneBody::Shell(pty) => {
+                                    (Some(pty.command.clone()), None, None, None)
+                                }
+                                PaneBody::Component(c) => {
+                                    (None, Some(c.name.clone()), c.arg.clone(), None)
+                                }
+                                PaneBody::Web(w) => (None, None, None, Some(w.url.clone())),
+                            };
+                            panes.push(SnapPane {
+                                id,
+                                kind: p.kind,
+                                title: p.title.clone(),
+                                cwd: p.cwd_now().display().to_string(),
+                                command,
+                                component,
+                                arg,
+                                url,
+                                scrollback: p.scrollback_text(),
+                                floating: p.floating,
+                                paired_shell: self.web_pairs.get(&id).map(|w| w.shell),
+                                show_shell: self.web_pairs.get(&id).is_some_and(|w| w.show_shell),
+                            });
+                        }
                     }
                 }
             }
@@ -748,6 +800,26 @@ impl Daemon {
                 p.title = sp.title.clone();
             }
             id_map.insert(sp.id, new_id);
+        }
+        for sp in &snap.panes {
+            if let (Some(id), Some(shell)) = (
+                id_map.get(&sp.id),
+                sp.paired_shell.and_then(|s| id_map.get(&s)),
+            ) && id != shell
+                && matches!(self.panes.get(id).map(|p| &p.body), Some(PaneBody::Web(_)))
+                && matches!(
+                    self.panes.get(shell).map(|p| &p.body),
+                    Some(PaneBody::Shell(_))
+                )
+            {
+                self.web_pairs.insert(
+                    *id,
+                    desktop::WebPair {
+                        shell: *shell,
+                        show_shell: sp.show_shell,
+                    },
+                );
+            }
         }
         let mut tabs = Vec::new();
         for tab in &snap.tabs {
@@ -1349,7 +1421,7 @@ impl Daemon {
                 _ => None,
             };
             if let Some(cmd) = cmd {
-                let output = Command::new("sh").arg("-lc").arg(&cmd).output();
+                let output = crate::platform::shell_command(&cmd).output();
                 let lines = match output {
                     Ok(o) => {
                         let mut text = String::from_utf8_lossy(&o.stdout).to_string();
@@ -1503,9 +1575,16 @@ fn render_builtin(
 ) -> Vec<String> {
     match name {
         "clock" => {
-            let stamp = Command::new("date")
-                .arg("+%Y-%m-%d %H:%M:%S %Z")
-                .output()
+            #[cfg(not(windows))]
+            let stamp = Command::new("date").arg("+%Y-%m-%d %H:%M:%S %Z").output();
+            #[cfg(windows)]
+            let stamp = {
+                let mut c =
+                    crate::platform::shell_command("Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz'");
+                crate::platform::hide_console(&mut c);
+                c.output()
+            };
+            let stamp = stamp
                 .ok()
                 .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
                 .unwrap_or_else(|| "clock unavailable".into());
@@ -1806,6 +1885,7 @@ pub fn query_remote(host: &RemoteHost) -> Result<Value> {
     bail!("unknown remote kind {}", host.kind)
 }
 
+#[cfg(unix)]
 pub fn serve(listener: UnixListener, tcp: Option<crate::tcp::TcpConfig>) -> Result<()> {
     let daemon = Arc::new(Mutex::new(Daemon::new()));
     if let Some(tcp) = tcp {
@@ -1821,7 +1901,8 @@ pub fn serve(listener: UnixListener, tcp: Option<crate::tcp::TcpConfig>) -> Resu
     Ok(())
 }
 
-fn handle_unix(stream: UnixStream, daemon: Arc<Mutex<Daemon>>) -> Result<()> {
+#[cfg(unix)]
+pub(crate) fn handle_unix(stream: UnixStream, daemon: Arc<Mutex<Daemon>>) -> Result<()> {
     let mut writer = stream.try_clone()?;
     let reader = BufReader::new(stream);
     for line in reader.lines() {
@@ -1868,7 +1949,8 @@ pub(crate) fn dispatch_line(line: &str, daemon: &Arc<Mutex<Daemon>>) -> (String,
     }
 }
 
-fn current_uid() -> u32 {
+#[cfg(unix)]
+pub(crate) fn current_uid() -> u32 {
     unsafe extern "C" {
         fn geteuid() -> u32;
     }
@@ -1876,6 +1958,7 @@ fn current_uid() -> u32 {
     unsafe { geteuid() }
 }
 
+#[cfg(unix)]
 fn socket_dir(path: &Path) -> &Path {
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
@@ -1883,6 +1966,7 @@ fn socket_dir(path: &Path) -> &Path {
     }
 }
 
+#[cfg(unix)]
 fn check_owner(path: &Path, owner: u32, expected: u32) -> Result<()> {
     if owner != expected {
         bail!(
@@ -1895,6 +1979,7 @@ fn check_owner(path: &Path, owner: u32, expected: u32) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn owned_socket_dir(dir: &Path) -> Result<fs::Metadata> {
     use std::os::unix::fs::MetadataExt;
     let meta = fs::symlink_metadata(dir)?;
@@ -1911,6 +1996,7 @@ fn owned_socket_dir(dir: &Path) -> Result<fs::Metadata> {
     Ok(meta)
 }
 
+#[cfg(unix)]
 pub fn verify_socket_dir(dir: &Path) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let meta = owned_socket_dir(dir)?;
@@ -1925,6 +2011,7 @@ pub fn verify_socket_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn verify_existing_socket(path: &Path, require_private: bool) -> Result<bool> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     match fs::symlink_metadata(path) {
@@ -1947,12 +2034,14 @@ fn verify_existing_socket(path: &Path, require_private: bool) -> Result<bool> {
     }
 }
 
+#[cfg(unix)]
 pub fn verify_client_socket(path: &Path) -> Result<()> {
     verify_socket_dir(socket_dir(path))?;
     verify_existing_socket(path, true)?;
     Ok(())
 }
 
+#[cfg(unix)]
 fn secure_socket_dir(dir: &Path) -> Result<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let before = owned_socket_dir(dir)?;
@@ -1971,6 +2060,7 @@ fn secure_socket_dir(dir: &Path) -> Result<()> {
     verify_socket_dir(dir)
 }
 
+#[cfg(unix)]
 pub fn bind_socket(path: &Path) -> Result<UnixListener> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     let parent = socket_dir(path);
@@ -2001,7 +2091,7 @@ pub fn bind_socket(path: &Path) -> Result<UnixListener> {
     Ok(listener)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod security_tests {
     use super::*;
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
