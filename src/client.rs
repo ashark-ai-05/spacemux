@@ -78,6 +78,29 @@ fn ensure_with(exe: impl FnOnce() -> Result<DaemonLaunch>) -> Result<()> {
         const DETACHED_PROCESS: u32 = 0x0000_0008;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+        // Windows inherits every inheritable handle, regardless of the
+        // redirected daemon stdio. If the daemon kept the CLI's output pipe,
+        // a caller capturing CLI output would wait until the daemon exited.
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Foundation::{
+                HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+            };
+            let handles = [
+                std::io::stdin().as_raw_handle(),
+                std::io::stdout().as_raw_handle(),
+                std::io::stderr().as_raw_handle(),
+            ];
+            for handle in handles {
+                if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                    // SAFETY: these are the process's standard handles; Rust
+                    // duplicates standard handles when a child needs to inherit them.
+                    unsafe {
+                        SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+                    }
+                }
+            }
+        }
     }
     let mut child = cmd
         .spawn()

@@ -20,7 +20,7 @@ import time
 root = sys.argv[1]
 binary = os.environ["SPACEMUX_BIN"]
 
-with tempfile.TemporaryDirectory(prefix="smx-smoke-", dir="/tmp") as tmp:
+with tempfile.TemporaryDirectory(prefix="smx-smoke-", dir=None if os.name == "nt" else "/tmp") as tmp:
     env = dict(os.environ)
     env["SPACEMUX_SOCKET"] = os.path.join(tmp, "s.sock")
     env["SPACEMUX_HOME"] = os.path.join(tmp, "home")
@@ -55,7 +55,8 @@ with tempfile.TemporaryDirectory(prefix="smx-smoke-", dir="/tmp") as tmp:
         cli("new-session", "work")
         cli("-s", "work", "split", "--vertical")
         cli("-s", "work", "split", "--horizontal")
-        cli("-s", "work", "send-keys", "--submit", "printf 'smoke-%s\\n' pty-ok")
+        command = "Write-Output ('smoke-' + 'pty-ok')" if os.name == "nt" else "printf 'smoke-%s\\n' pty-ok"
+        cli("-s", "work", "send-keys", "--submit", command)
         deadline = time.time() + 10
         while True:
             text = rpc("capture", session="work", scrollback=True)["text"]

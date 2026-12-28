@@ -44,17 +44,30 @@ impl Bounds {
     }
 }
 
+fn internal_app_host(url: &url::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    ["tauri.localhost", "ipc.localhost"]
+        .iter()
+        .any(|internal| host == *internal || host.ends_with(&format!(".{internal}")))
+}
+
 pub fn web_url(input: &str) -> Result<url::Url> {
     spacemux::platform::validate_web_url(input)?;
     let url = url::Url::parse(input)?;
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
         bail!("only http:// and https:// URLs are allowed");
     }
+    if internal_app_host(&url) {
+        bail!("web panes cannot load the desktop app's internal origin");
+    }
     Ok(url)
 }
 
 pub fn navigation_allowed(url: &url::Url) -> bool {
-    matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
+    matches!(url.scheme(), "http" | "https") && url.host_str().is_some() && !internal_app_host(url)
 }
 
 pub fn name(input: &str, what: &str) -> Result<String> {
@@ -123,6 +136,36 @@ mod tests {
         assert!(!navigation_allowed(
             &url::Url::parse("file:///tmp/a").unwrap()
         ));
+    }
+
+    #[test]
+    fn internal_desktop_hosts_are_blocked_in_web_panes() {
+        for bad in [
+            "http://tauri.localhost",
+            "https://tauri.localhost/index.html",
+            "http://ipc.localhost/send_pty_input",
+            "https://ipc.localhost:443/",
+            "http://TAURI.LOCALHOST:8080/",
+            "https://ipc.localhost./",
+            "http://user@tauri.localhost/",
+            "http://sub.tauri.localhost/",
+        ] {
+            assert!(web_url(bad).is_err(), "{bad}");
+            assert!(!navigation_allowed(&url::Url::parse(bad).unwrap()), "{bad}");
+        }
+        for good in [
+            "http://localhost:3000/",
+            "http://127.0.0.1:3000/",
+            "https://example.com/tauri.localhost",
+            "https://tauri.localhost.example.com/",
+            "https://notipc.localhost/",
+        ] {
+            assert!(web_url(good).is_ok(), "{good}");
+            assert!(
+                navigation_allowed(&url::Url::parse(good).unwrap()),
+                "{good}"
+            );
+        }
     }
 
     #[test]

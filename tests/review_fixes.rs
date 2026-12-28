@@ -256,6 +256,24 @@ fn windows_sh() -> String {
     "sh.exe".to_string()
 }
 
+#[cfg(windows)]
+fn windows_helper(d: &D, name: &str) {
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/windows_helper.rs");
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let out = Command::new(rustc)
+        .args(["--edition=2024", "--crate-name", "windows_helper"])
+        .arg(source)
+        .arg("-o")
+        .arg(d.path("bin").join(format!("{name}.exe")))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "cannot build Windows test helper: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 fn os_cmd<'a>(unix: &'a str, windows: &'a str) -> &'a str {
     if cfg!(windows) { windows } else { unix }
 }
@@ -625,6 +643,19 @@ SPACEMUX_SOCKET='{socket}' SPACEMUX_HOME='{home}' exec '{bin}' rpc "$last""#,
             bin = env!("CARGO_BIN_EXE_spacemux"),
         ),
     );
+    #[cfg(windows)]
+    {
+        let bin = local.path("bin");
+        for (file, value) in [
+            ("ssh-log", local.path("ssh-args")),
+            ("ssh-socket", ssh_remote.path("s.sock")),
+            ("ssh-home", ssh_remote.path("home")),
+            ("ssh-bin", PathBuf::from(env!("CARGO_BIN_EXE_spacemux"))),
+        ] {
+            fs::write(bin.join(file), value.to_str().unwrap()).unwrap();
+        }
+        windows_helper(&local, "ssh");
+    }
     local.start(None);
 
     local.rpc("new-session", json!({"name": "local-work"}));
@@ -858,6 +889,8 @@ fn web_panes_preview_local_pages_and_detect_urls_and_ports() {
     let browser = format!("printf '%s\\n' \"$1\" > '{}'", opened.display());
     d.script("xdg-open", &browser);
     d.script("open", &browser);
+    #[cfg(windows)]
+    windows_helper(&d, "cmd");
     d.start(None);
     d.rpc("new-session", json!({"name": "web"}));
     let shell = ids(&d.rpc("frame", json!({"session": "web"})))[0];

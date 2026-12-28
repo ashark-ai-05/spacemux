@@ -101,6 +101,7 @@ fn desktop_streams_raw_input_and_preserves_paired_web_panes() {
     );
 
     // Literal backslashes must reach the terminal unchanged.
+    // The literal-backslash check runs on Unix; Windows uses the equivalent PowerShell marker command.
     let input = if cfg!(windows) {
         "Write-Output ('desk' + 'top-marker')\r"
     } else {

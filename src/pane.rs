@@ -60,9 +60,83 @@ impl SharedScreen {
     }
 }
 
+const CONPTY_CURSOR_QUERY: &[u8] = b"\x1b[6n";
+
+/// portable-pty creates Windows consoles with PSEUDOCONSOLE_INHERIT_CURSOR.
+/// ConPTY starts by requesting the cursor position and waits for a reply before
+/// processing input. The daemon answers once, even when no client is attached.
+#[derive(Default)]
+#[cfg_attr(not(windows), allow(dead_code))]
+struct ConPtyStartup {
+    done: bool,
+    pending: Vec<u8>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl ConPtyStartup {
+    /// Remove only the initial query, so desktop terminals do not answer it a
+    /// second time. Later queries remain available to interactive clients.
+    fn feed(&mut self, bytes: &[u8]) -> (Vec<u8>, bool) {
+        if bytes.is_empty() {
+            return (Vec::new(), false);
+        }
+        if self.done {
+            return (bytes.to_vec(), false);
+        }
+        self.pending.extend_from_slice(bytes);
+        if self.pending.len() < CONPTY_CURSOR_QUERY.len()
+            && CONPTY_CURSOR_QUERY.starts_with(&self.pending)
+        {
+            return (Vec::new(), false);
+        }
+        self.done = true;
+        let mut data = std::mem::take(&mut self.pending);
+        if data.starts_with(CONPTY_CURSOR_QUERY) {
+            data.drain(..CONPTY_CURSOR_QUERY.len());
+            (data, true)
+        } else {
+            (data, false)
+        }
+    }
+
+    fn finish(&mut self) -> Vec<u8> {
+        self.done = true;
+        std::mem::take(&mut self.pending)
+    }
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct ConPtyReady {
+    done: Mutex<bool>,
+    changed: std::sync::Condvar,
+}
+
+#[cfg(windows)]
+impl ConPtyReady {
+    fn complete(&self) {
+        *self.done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.changed.notify_all();
+    }
+
+    fn wait(&self) {
+        let guard = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut guard, _) = self
+            .changed
+            .wait_timeout_while(guard, Duration::from_secs(3), |done| !*done)
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = true;
+    }
+}
+
 pub struct PtyPane {
     master: Box<dyn MasterPty + Send>,
+    #[cfg(not(windows))]
     writer: Box<dyn Write + Send>,
+    #[cfg(windows)]
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    #[cfg(windows)]
+    ready: Arc<ConPtyReady>,
     child: Box<dyn Child + Send + Sync>,
     pub screen: Arc<Mutex<SharedScreen>>,
     pub pid: Option<u32>,
@@ -107,26 +181,75 @@ impl PtyPane {
         let writer = pair.master.take_writer().context("pty writer")?;
         let screen = Arc::new(Mutex::new(SharedScreen::new(rows, cols)));
         let screen_thread = Arc::clone(&screen);
+        #[cfg(windows)]
+        let writer = Arc::new(Mutex::new(writer));
+        #[cfg(windows)]
+        let ready = Arc::new(ConPtyReady::default());
+        #[cfg(windows)]
+        let writer_thread = Arc::clone(&writer);
+        #[cfg(windows)]
+        let ready_thread = Arc::clone(&ready);
         std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
+            #[cfg(windows)]
+            let mut startup = ConPtyStartup::default();
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        if let Ok(mut s) = screen_thread.lock() {
-                            s.push(&buf[..n]);
+                        #[cfg(windows)]
+                        let filtered = startup.feed(&buf[..n]);
+                        #[cfg(windows)]
+                        let bytes = {
+                            if filtered.1 {
+                                let mut w = writer_thread.lock().unwrap_or_else(|e| e.into_inner());
+                                let (row, col) = screen_thread
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .parser
+                                    .screen()
+                                    .cursor_position();
+                                let reply = format!("\x1b[{};{}R", row + 1, col + 1);
+                                if let Err(e) =
+                                    w.write_all(reply.as_bytes()).and_then(|_| w.flush())
+                                {
+                                    eprintln!("ConPTY cursor response failed: {e}");
+                                }
+                            }
+                            if startup.done {
+                                ready_thread.complete();
+                            }
+                            filtered.0.as_slice()
+                        };
+                        #[cfg(not(windows))]
+                        let bytes = &buf[..n];
+                        if !bytes.is_empty()
+                            && let Ok(mut s) = screen_thread.lock()
+                        {
+                            s.push(bytes);
                         }
                     }
                     Err(_) => break,
                 }
             }
             if let Ok(mut s) = screen_thread.lock() {
+                #[cfg(windows)]
+                {
+                    let rest = startup.finish();
+                    if !rest.is_empty() {
+                        s.push(&rest);
+                    }
+                }
                 s.exited = true;
             }
+            #[cfg(windows)]
+            ready_thread.complete();
         });
         Ok(Self {
             master: pair.master,
             writer,
+            #[cfg(windows)]
+            ready,
             child,
             screen,
             pid,
@@ -135,8 +258,19 @@ impl PtyPane {
     }
 
     pub fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
-        self.writer.write_all(bytes)?;
-        self.writer.flush()?;
+        #[cfg(not(windows))]
+        {
+            self.writer.write_all(bytes)?;
+            self.writer.flush()?;
+        }
+        #[cfg(windows)]
+        {
+            // The cursor report must reach ConPTY before any user input.
+            self.ready.wait();
+            let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+            w.write_all(bytes)?;
+            w.flush()?;
+        }
         Ok(())
     }
 
@@ -556,6 +690,28 @@ pub fn run_external_component(command: &str, cwd: &Path) -> Result<Vec<String>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conpty_startup_answers_only_initial_cursor_query_across_chunks() {
+        let initial = b"\x1b[6n\x1b[?9001hPS> ";
+        for split in 0..=initial.len() {
+            let mut startup = ConPtyStartup::default();
+            let (mut out, first) = startup.feed(&initial[..split]);
+            let (rest, second) = startup.feed(&initial[split..]);
+            out.extend(rest);
+            assert!(first ^ second, "split at {split}");
+            assert_eq!(out, b"\x1b[?9001hPS> ");
+            let (later, answer) = startup.feed(b"\x1b[6n");
+            assert_eq!(later, b"\x1b[6n");
+            assert!(!answer);
+        }
+
+        let mut other = ConPtyStartup::default();
+        assert_eq!(other.feed(b"hello"), (b"hello".to_vec(), false));
+        let mut partial = ConPtyStartup::default();
+        assert_eq!(partial.feed(b"\x1b["), (Vec::new(), false));
+        assert_eq!(partial.finish(), b"\x1b[");
+    }
 
     #[test]
     fn finds_urls_and_ports() {

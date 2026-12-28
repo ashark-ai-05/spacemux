@@ -152,6 +152,7 @@ fn shortcut_script(token: &str) -> String {
     format!(
         r#"(() => {{
   window.addEventListener('keydown', (e) => {{
+    if (!e.isTrusted) return;
     let action = null;
     if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.code === 'KeyW') action = 'flip';
     if (e.key === 'F1') action = 'help';
@@ -165,20 +166,11 @@ fn shortcut_script(token: &str) -> String {
     )
 }
 
-fn random_token() -> String {
-    // Unique per webview; the action channel can only flip a pane or open help.
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static N: AtomicU64 = AtomicU64::new(0);
-    let t = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!(
-        "{:x}{:x}{:x}",
-        t,
-        std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed)
-    )
+fn random_token() -> Result<String> {
+    // Unguessable per webview; the action channel can only flip a pane or open help.
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|e| anyhow!("cannot generate shortcut token: {e}"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 fn create_web(
@@ -191,7 +183,7 @@ fn create_web(
     let window = app
         .get_window("main")
         .ok_or_else(|| anyhow!("main window is closed"))?;
-    let token = random_token();
+    let token = random_token()?;
     let action_app = app.clone();
     let load_app = app.clone();
     let nav_session = session.to_string();
