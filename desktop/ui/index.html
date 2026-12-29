@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>spacemux</title>
+  <link rel="stylesheet" href="/src/style.css" />
+</head>
+<body>
+  <header id="topbar">
+    <div class="brand"><span class="logo" aria-hidden="true"></span>spacemux</div>
+    <label class="sr-only" for="sessions">Session</label>
+    <select id="sessions" aria-label="Session"></select>
+    <button id="new-session" title="New session" aria-label="New session">＋</button>
+    <div class="segmented" role="group" aria-label="Layout">
+      <button id="layout-tile" data-layout="tile" title="Tile layout (Alt+1)">Tile</button>
+      <button id="layout-scroll" data-layout="scroll" title="Scroll layout (Alt+2)">Scroll</button>
+    </div>
+    <div id="remotes" class="badges" aria-label="Hosts"></div>
+    <div id="agents" class="badges" aria-label="Agent states"></div>
+    <div class="spacer"></div>
+    <button id="add-shell" title="New shell (Alt+N)">+ Shell</button>
+    <button id="add-web" title="New web pane (Alt+B)">+ Web Pane</button>
+    <button id="snapshot" title="Snapshots (Alt+S)">Snapshot</button>
+    <button id="detach" class="detach" title="Detach; processes keep running (Alt+D)"><span class="dot"></span><span id="detach-label">Connecting</span></button>
+    <button id="help" title="Keyboard shortcuts (F1)" aria-label="Keyboard shortcuts">?</button>
+  </header>
+  <nav id="tabs" aria-label="Tabs"></nav>
+  <div id="error" role="alert" hidden><span id="error-text"></span><button id="error-close" aria-label="Dismiss">×</button></div>
+  <main id="workspace" aria-label="Workspace"><div id="canvas"></div></main>
+  <div id="detached" hidden>
+    <h1>Detached</h1>
+    <p>Your terminals, web panes and agents are still running in the background.</p>
+    <button id="reattach" class="primary">Reattach</button>
+  </div>
+  <div id="overlay" hidden><div id="dialog" role="dialog" aria-modal="true"></div></div>
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>

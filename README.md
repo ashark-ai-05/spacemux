@@ -4,20 +4,20 @@ A persistent terminal workspace: real shell panes, tiled layouts, detach and rea
 
 spacemux is an original clean-room implementation. It was designed from the public Ratspace documentation and the public First Look video, without cloning, installing, or running Ratspace.
 
-It runs inside an existing terminal and does not need a Wayland compositor. spacemux is Linux-tested. macOS is included as a CI build and test target, and macOS-specific paths (such as `lsof` and `open`) are implemented, but it has not been tested on physical macOS hardware.
+It runs inside an existing terminal and does not need a Wayland compositor, and it also has a [desktop app](desktop/README.md). spacemux is Linux-tested. macOS and Windows are CI build and test targets, but neither has been tested on physical hardware.
 
 ## Why it goes further
 
 | Capability | Ratspace | spacemux |
 | --- | --- | --- |
-| Host | Linux Wayland desktop, or a headless Linux session | Any terminal on Linux (tested) or macOS (CI target, not tested on physical hardware) |
+| Host | Linux Wayland desktop, or a headless Linux session | Any terminal on Linux (tested), macOS or Windows (CI targets), plus the desktop app |
 | Persistence | Detach keeps the session; closing the window stops it unless configured | A background daemon owns every PTY, so detaching the client never kills programs |
-| Graphical apps | Native Wayland windows tiled beside shells | Web/app bridge panes: terminal text preview of a URL, live URL and port detection, one command to open the system browser |
+| Graphical apps | Native Wayland windows tiled beside shells | Desktop app: live native web panes with one-key flip to a shell. Terminal client: text preview of a URL, live URL and port detection, one command to open the system browser |
 | Remotes | SSH and P2P import of remote panes | Named SSH or token-protected TCP remotes, listed together with local sessions |
 | Components | Built-in Ratatui components with ports | Built-in components plus a JSON-lines protocol for external widgets |
 | Agents | Status reports, resume prompts, cost component | Automatic pane badges: active, waiting, idle, error, exited, plus notify and broadcast |
 | Layouts | Saved sessions and snapshots | Declarative TOML/JSON layouts, snapshots that include scrollback, restore into a new session |
-| Control | CLI and socket protocol | Newline-delimited JSON protocol over a Unix socket, plus a scriptable CLI |
+| Control | CLI and socket protocol | Newline-delimited JSON protocol over a Unix socket or authenticated Windows loopback connection, plus a scriptable CLI |
 
 ## Architecture
 
@@ -47,6 +47,18 @@ cargo build --release
 ~~~
 
 Install locally with `cargo install --path .`.
+
+## Desktop app
+
+The desktop app runs on Linux, macOS and Windows. See [desktop/README.md](desktop/README.md) for system dependencies.
+
+~~~sh
+cd desktop/ui
+npm ci
+npm run build
+cd ../src-tauri
+cargo run --features tauri/custom-protocol
+~~~
 
 ## Use
 
@@ -125,6 +137,10 @@ Replies are `{"id":1,"ok":true,"result":...}` or `{"id":1,"ok":false,"error":"..
 
 ## Remote access and security
 
+On Linux and macOS, local clients connect through a private Unix socket. On Windows, the daemon listens only on `127.0.0.1` and writes its port and a random 256-bit token to `%LOCALAPPDATA%\spacemux\daemon.json`. That directory and file are restricted to the current user. Set `SPACEMUX_LOCAL_PORT` to choose a fixed Windows local port; the default is an ephemeral port. `SPACEMUX_SOCKET` overrides the local endpoint path on every system.
+
+On Windows, interactive shells use PowerShell 7 (`pwsh.exe`), then Windows PowerShell, then `%COMSPEC%`, then `cmd.exe`.
+
 TCP control is disabled unless the daemon is started with `--listen`. Prefer SSH remotes (`spacemux remote add lab --ssh user@server`) or SSH port forwarding, because TCP sends the token and all commands without encryption.
 
 ~~~sh
@@ -152,9 +168,9 @@ spacemux remote add lab --tcp 127.0.0.1:7878 --token-file ~/.config/spacemux/tok
 
 ## Limits
 
-- This is a terminal application. It does not composite native GUI windows the way a Wayland desktop does. Graphical and web apps are represented by preview panes, detected URLs and ports, and opening the system browser.
+- The terminal client represents web apps as text previews, detected URLs and ports, and can open the system browser. The desktop app displays live web pages in native webviews. Neither embeds arbitrary native GUI applications.
 - Remote federation queries saved hosts. It does not implement Ratspace peer-to-peer pairing.
-- TCP remotes require a token file. The daemon does not listen on TCP unless started with `--listen` and `--token-file`.
+- TCP remotes require a token file. On Linux and macOS, the daemon does not listen on TCP unless started with `--listen` and `--token-file`. On Windows, only the authenticated loopback listener for local clients is enabled by default.
 
 ## Tests
 

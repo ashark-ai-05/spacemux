@@ -2,6 +2,7 @@ use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
@@ -42,10 +43,12 @@ fn poll(what: &str, mut f: impl FnMut() -> (bool, Value)) -> Value {
 
 impl D {
     fn empty() -> Self {
-        let dir = tempfile::Builder::new()
-            .prefix("smx")
-            .tempdir_in("/tmp")
-            .unwrap();
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("smx");
+        #[cfg(unix)]
+        let dir = builder.tempdir_in("/tmp").unwrap();
+        #[cfg(windows)]
+        let dir = builder.tempdir().unwrap();
         fs::write(dir.path().join("token"), format!("{TOKEN}\n")).unwrap();
         fs::write(dir.path().join("wrong"), WRONG).unwrap();
         fs::create_dir(dir.path().join("bin")).unwrap();
@@ -86,6 +89,13 @@ impl D {
 
     fn daemon_command(&self, listen: Option<&str>, extra: &[&str]) -> Command {
         let mut c = self.command();
+        #[cfg(windows)]
+        {
+            let browser = self.path("bin").join("browser.exe");
+            if browser.is_file() {
+                c.env("SPACEMUX_BROWSER", browser);
+            }
+        }
         c.arg("daemon");
         if let Some(addr) = listen {
             c.arg("--listen");
@@ -138,11 +148,27 @@ impl D {
     }
 
     fn try_rpc(&self, method: &str, params: Value) -> Result<Value, String> {
-        let mut stream = std::os::unix::net::UnixStream::connect(self.path("s.sock"))
-            .map_err(|e| e.to_string())?;
-        stream
-            .set_read_timeout(Some(Duration::from_secs(15)))
-            .unwrap();
+        #[cfg(unix)]
+        let mut stream = {
+            let stream = std::os::unix::net::UnixStream::connect(self.path("s.sock"))
+                .map_err(|e| e.to_string())?;
+            stream
+                .set_read_timeout(Some(Duration::from_secs(15)))
+                .unwrap();
+            stream
+        };
+        #[cfg(windows)]
+        let mut stream = {
+            let text = fs::read_to_string(self.path("s.sock")).map_err(|e| e.to_string())?;
+            let d: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+            let addr = d["address"].as_str().ok_or("missing address")?;
+            let mut stream = TcpStream::connect(addr).map_err(|e| e.to_string())?;
+            stream
+                .set_read_timeout(Some(Duration::from_secs(15)))
+                .unwrap();
+            writeln!(stream, "{}", json!({"token": d["token"]})).map_err(|e| e.to_string())?;
+            stream
+        };
         writeln!(
             stream,
             "{}",
@@ -178,9 +204,13 @@ impl D {
 
     fn script(&self, name: &str, body: &str) {
         let path = self.path("bin").join(name);
+        #[cfg(windows)]
+        let shell = windows_sh();
+        #[cfg(unix)]
+        let shell = "/bin/sh".to_string();
         // Use a separate process to write the executable, avoiding text-file-busy
         // races with other tests that fork processes.
-        let mut child = Command::new("/bin/sh")
+        let mut child = Command::new(&shell)
             .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
             .arg(&path)
             .stdin(Stdio::piped())
@@ -193,6 +223,12 @@ impl D {
             .write_all(format!("#!/bin/sh\n{body}\n").as_bytes())
             .unwrap();
         assert!(child.wait().unwrap().success());
+        #[cfg(windows)]
+        {
+            // Windows cannot execute extensionless scripts directly.
+            let wrapper = format!("@echo off\r\n\"{}\" \"{}\" %*\r\n", shell, path.display());
+            fs::write(self.path("bin").join(format!("{name}.cmd")), wrapper).unwrap();
+        }
     }
 
     fn expect_start_failure(&self, mut cmd: Command, expected: &str) {
@@ -211,6 +247,42 @@ impl Drop for D {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+#[cfg(windows)]
+fn windows_sh() -> String {
+    for candidate in [
+        r"C:\Program Files\Git\usr\bin\sh.exe",
+        r"C:\Program Files\Git\bin\sh.exe",
+        r"C:\Program Files\Git\bin\bash.exe",
+    ] {
+        if std::path::Path::new(candidate).is_file() {
+            return candidate.to_string();
+        }
+    }
+    "sh.exe".to_string()
+}
+
+#[cfg(windows)]
+fn windows_helper(d: &D, name: &str) {
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/windows_helper.rs");
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let out = Command::new(rustc)
+        .args(["--edition=2024", "--crate-name", "windows_helper"])
+        .arg(source)
+        .arg("-o")
+        .arg(d.path("bin").join(format!("{name}.exe")))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "cannot build Windows test helper: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn os_cmd<'a>(unix: &'a str, windows: &'a str) -> &'a str {
+    if cfg!(windows) { windows } else { unix }
 }
 
 fn run_bounded(cmd: &mut Command) -> Output {
@@ -305,6 +377,25 @@ fn listener_addresses(d: &D, port: u16) -> Vec<String> {
             }
         }
         found
+    } else if cfg!(windows) {
+        let pid = d.child.as_ref().unwrap().id();
+        let out = Command::new("netstat").arg("-ano").output().unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| {
+                let c: Vec<&str> = line.split_whitespace().collect();
+                if c.len() == 5
+                    && c[0] == "TCP"
+                    && c[1].ends_with(&format!(":{port}"))
+                    && c[4] == pid.to_string()
+                    && (c[2] == "0.0.0.0:0" || c[2] == "[::]:0")
+                {
+                    Some(c[1].to_string())
+                } else {
+                    None
+                }
+            })
+            .collect()
     } else {
         let pid = d.child.as_ref().unwrap().id().to_string();
         let out = Command::new("lsof")
@@ -488,6 +579,7 @@ fn tcp_rejects_oversized_lines() {
     assert_eq!(d.rpc("ping", json!({}))["pong"], true);
 }
 
+#[cfg(unix)]
 #[test]
 fn daemon_creates_private_unix_socket_and_clients_refuse_unsafe_directory() {
     let mut d = D::empty();
@@ -558,6 +650,19 @@ SPACEMUX_SOCKET='{socket}' SPACEMUX_HOME='{home}' exec '{bin}' rpc "$last""#,
             bin = env!("CARGO_BIN_EXE_spacemux"),
         ),
     );
+    #[cfg(windows)]
+    {
+        let bin = local.path("bin");
+        for (file, value) in [
+            ("ssh-log", local.path("ssh-args")),
+            ("ssh-socket", ssh_remote.path("s.sock")),
+            ("ssh-home", ssh_remote.path("home")),
+            ("ssh-bin", PathBuf::from(env!("CARGO_BIN_EXE_spacemux"))),
+        ] {
+            fs::write(bin.join(file), value.to_str().unwrap()).unwrap();
+        }
+        windows_helper(&local, "ssh");
+    }
     local.start(None);
 
     local.rpc("new-session", json!({"name": "local-work"}));
@@ -791,6 +896,9 @@ fn web_panes_preview_local_pages_and_detect_urls_and_ports() {
     let browser = format!("printf '%s\\n' \"$1\" > '{}'", opened.display());
     d.script("xdg-open", &browser);
     d.script("open", &browser);
+    // The daemon launcher forwards this helper through SPACEMUX_BROWSER.
+    #[cfg(windows)]
+    windows_helper(&d, "browser");
     d.start(None);
     d.rpc("new-session", json!({"name": "web"}));
     let shell = ids(&d.rpc("frame", json!({"session": "web"})))[0];
@@ -844,7 +952,10 @@ fn web_panes_preview_local_pages_and_detect_urls_and_ports() {
         json!({
             "session": "web",
             "pane": shell,
-            "command": "printf 'Visit https://example.test/app\\nListening on localhost:4317\\n'; sleep 60"
+            "command": os_cmd(
+                "printf 'Visit https://example.test/app\\nListening on localhost:4317\\n'; sleep 60",
+                "Write-Output 'Visit https://example.test/app'; Write-Output 'Listening on localhost:4317'; Start-Sleep -Seconds 60"
+            )
         }),
     );
     let detected_id = split["pane"].as_u64().unwrap();
@@ -992,7 +1103,7 @@ fn attach_renders_frames_after_detach() {
 
     d.rpc(
         "send-keys",
-        json!({"session": "work", "keys": "printf 'before-%s\\n' detach", "submit": true}),
+        json!({"session": "work", "keys": os_cmd("printf 'before-%s\\n' detach", "Write-Output ('before-' + 'detach')"), "submit": true}),
     );
     let contains = |f: &Value, needle: &str| pane(f, id)["lines"].to_string().contains(needle);
     poll("initial frame output", || {
@@ -1007,7 +1118,7 @@ fn attach_renders_frames_after_detach() {
 
     d.rpc(
         "send-keys",
-        json!({"session": "work", "keys": "printf 'while-%s\\n' detached", "submit": true}),
+        json!({"session": "work", "keys": os_cmd("printf 'while-%s\\n' detached", "Write-Output ('while-' + 'detached')"), "submit": true}),
     );
     poll("output while detached", || {
         let c = d.rpc("capture", json!({"session": "work"}));
@@ -1040,22 +1151,44 @@ fn attach_renders_frames_after_detach() {
 fn status_reports_all_agent_state_badges() {
     let d = D::local();
     d.rpc("new-session", json!({"name": "agents"}));
-    let commands = [
-        (
-            "active",
-            "while :; do echo codex working now; sleep 0.1; done # codex",
-        ),
-        (
-            "waiting",
-            "printf 'Allow this command? [y/n]\\n'; sleep 60 # codex",
-        ),
-        ("idle", "printf 'finished work\\n'; sleep 60 # codex"),
-        (
-            "error",
-            "printf 'error: could not compile\\n'; sleep 60 # codex",
-        ),
-        ("exited", "printf 'finished work\\n'; exit 0 # codex"),
-    ];
+    let commands = if cfg!(windows) {
+        [
+            (
+                "active",
+                "while ($true) { Write-Output 'codex working now'; Start-Sleep -Milliseconds 100 } # codex",
+            ),
+            (
+                "waiting",
+                "Write-Output 'Allow this command? [y/n]'; Start-Sleep -Seconds 60 # codex",
+            ),
+            (
+                "idle",
+                "Write-Output 'finished work'; Start-Sleep -Seconds 60 # codex",
+            ),
+            (
+                "error",
+                "Write-Output 'error: could not compile'; Start-Sleep -Seconds 60 # codex",
+            ),
+            ("exited", "Write-Output 'finished work'; exit 0 # codex"),
+        ]
+    } else {
+        [
+            (
+                "active",
+                "while :; do echo codex working now; sleep 0.1; done # codex",
+            ),
+            (
+                "waiting",
+                "printf 'Allow this command? [y/n]\\n'; sleep 60 # codex",
+            ),
+            ("idle", "printf 'finished work\\n'; sleep 60 # codex"),
+            (
+                "error",
+                "printf 'error: could not compile\\n'; sleep 60 # codex",
+            ),
+            ("exited", "printf 'finished work\\n'; exit 0 # codex"),
+        ]
+    };
     let mut expected = Vec::new();
     for (state, command) in commands {
         // Keep each agent in its own tab so rendering does not narrow the pane.
@@ -1103,7 +1236,10 @@ fn status_reports_all_agent_state_badges() {
 
 #[test]
 fn committed_smoke_script_runs() {
+    #[cfg(unix)]
     let mut cmd = Command::new("/bin/sh");
+    #[cfg(windows)]
+    let mut cmd = Command::new(windows_sh());
     cmd.arg(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/smoke.sh"))
         .env("SPACEMUX_BIN", env!("CARGO_BIN_EXE_spacemux"));
     // The smoke script has its own bounded waits; give it more time than a

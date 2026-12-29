@@ -139,6 +139,13 @@ fn component_protocol_and_layout_and_agent_status() {
     )
     .unwrap();
     let cmd = format!("sh {}", script.display());
+    #[cfg(windows)]
+    let cmd = {
+        let _ = cmd;
+        String::from(
+            r#"$null = [Console]::In.ReadLine(); Write-Output '{"type":"render","lines":["external-widget-ok"]}'"#,
+        )
+    };
     let ext = env.json(&["-s", "tools", "component", "run", "external", "--arg", &cmd]);
     let pane = ext["pane"].as_u64().unwrap().to_string();
     let cap = env.json(&["-s", "tools", "capture", "--pane", &pane]);

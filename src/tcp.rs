@@ -223,6 +223,16 @@ impl Drop for ConnectionGuard {
     }
 }
 
+/// Configuration for the local Windows IPC listener. Only 127.0.0.1 is accepted.
+pub fn local_config(listener: TcpListener, token: String) -> Result<TcpConfig> {
+    validate_token(&token)?;
+    match listener.local_addr()? {
+        SocketAddr::V4(a) if *a.ip() == std::net::Ipv4Addr::LOCALHOST => {}
+        _ => bail!("local IPC must listen on 127.0.0.1"),
+    }
+    Ok(TcpConfig { listener, token })
+}
+
 pub fn start(config: TcpConfig, daemon: Arc<Mutex<Daemon>>) -> Result<()> {
     validate_token(&config.token)?;
     let state = Arc::new(TcpState::new(config.token, Limits::default()));
@@ -401,6 +411,7 @@ fn handle(stream: TcpStream, daemon: &Arc<Mutex<Daemon>>, state: &TcpState) -> R
                 let (reply, shutdown) = dispatch_line(&line, daemon);
                 writeln!(writer, "{reply}")?;
                 if shutdown {
+                    crate::ipc::cleanup_on_shutdown();
                     std::process::exit(0);
                 }
             }
@@ -530,6 +541,7 @@ mod tests {
             remotes: Vec::new(),
             connections: Vec::new(),
             home: dir.to_path_buf(),
+            web_pairs: HashMap::new(),
             cols: 120,
             rows: 36,
         }))
