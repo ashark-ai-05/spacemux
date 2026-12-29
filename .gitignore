@@ -5,3 +5,6 @@
 /desktop/ui/dist
 /desktop/src-tauri/target
 /desktop/src-tauri/gen
+dist/
+assets/
+packaging/out/

@@ -1,0 +1,17 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+# Winget default locale manifest template. NOT SUBMITTED.
+PackageIdentifier: AsharkAi05.Spacemux
+PackageVersion: "@VERSION@"
+PackageLocale: en-US
+Publisher: ashark-ai-05
+PackageName: spacemux
+PackageUrl: https://github.com/ashark-ai-05/spacemux
+License: MIT
+LicenseUrl: https://github.com/ashark-ai-05/spacemux/blob/main/LICENSE
+ShortDescription: Persistent terminal workspace with a daemon, tiled panes and snapshots.
+Tags:
+  - terminal
+  - multiplexer
+  - workspace
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

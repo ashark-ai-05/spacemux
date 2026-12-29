@@ -1,0 +1,23 @@
+{
+    "version": "@VERSION@",
+    "description": "Persistent terminal workspace with a daemon, tiled panes and snapshots",
+    "homepage": "https://github.com/ashark-ai-05/spacemux",
+    "license": "MIT",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/ashark-ai-05/spacemux/releases/download/@TAG@/spacemux-cli-@VERSION@-windows-x86_64.zip",
+            "hash": "@SHA_CLI_WINDOWS_X86_64@"
+        }
+    },
+    "extract_dir": "spacemux-cli-@VERSION@-windows-x86_64",
+    "bin": "spacemux.exe",
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/ashark-ai-05/spacemux/releases/download/v$version/spacemux-cli-$version-windows-x86_64.zip"
+            }
+        },
+        "extract_dir": "spacemux-cli-$version-windows-x86_64"
+    }
+}
