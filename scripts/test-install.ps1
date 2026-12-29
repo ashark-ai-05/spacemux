@@ -88,3 +88,7 @@ try {
 finally {
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
 }
+
+# Propagate success explicitly: the expected-failure cases leave a non-zero
+# $LASTEXITCODE behind, which pwsh -File would otherwise return.
+exit 0
