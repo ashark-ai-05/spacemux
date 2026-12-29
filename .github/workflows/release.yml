@@ -5,6 +5,8 @@
 #   publishing is a manual step for the repository owner.
 # - workflow_dispatch (any branch): builds everything and uploads the results as
 #   workflow artifacts only. No release is created.
+# - pull_request: same dry run as workflow_dispatch, so packaging changes are
+#   proven on all 3 OSes before merge. No release is created.
 #
 # Builds are unsigned unless signing secrets are configured (see README,
 # "Code signing"). Missing secrets never fail the build.
@@ -15,6 +17,9 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+  # Dry run on pull requests: builds every bundle and uploads workflow
+  # artifacts only. The draft-release job runs only on tag pushes.
+  pull_request:
 
 permissions:
   contents: read

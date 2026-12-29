@@ -40,7 +40,7 @@ ok "reinstall over an existing binary"
 # 3. Tampered archive is rejected and nothing is installed.
 mkdir -p "$work/bad"
 cp "$assets"/* "$work/bad/"
-archive=$(cd "$work/bad" && ls spacemux-cli-*.tar.gz | head -n 1)
+archive=$(cd "$work/bad" && find . -maxdepth 1 -name 'spacemux-cli-*.tar.gz' | sed 's|^\./||' | sort | head -n 1)
 [ -n "$archive" ] || fail "a CLI archive is present in the assets"
 printf 'tampered' >> "$work/bad/$archive"
 if sh scripts/install.sh --from-dir "$work/bad" --dir "$work/bad-bin" > "$work/bad.log" 2>&1; then
