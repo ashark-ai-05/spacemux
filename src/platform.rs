@@ -214,8 +214,20 @@ pub fn browser_command(os: &str, url: &str) -> Result<Command> {
     }
 }
 
+fn browser_command_with_override(os: &str, url: &str, custom: Option<&str>) -> Result<Command> {
+    validate_web_url(url)?;
+    if let Some(program) = custom.map(str::trim).filter(|p| !p.is_empty()) {
+        // Pass the validated URL directly as one argument, without a shell.
+        let mut c = Command::new(program);
+        c.arg(url);
+        return Ok(c);
+    }
+    browser_command(os, url)
+}
+
 pub fn open_url(url: &str) -> Result<String> {
-    let mut cmd = browser_command(std::env::consts::OS, url)?;
+    let custom = std::env::var("SPACEMUX_BROWSER").ok();
+    let mut cmd = browser_command_with_override(std::env::consts::OS, url, custom.as_deref())?;
     let program = cmd.get_program().to_string_lossy().to_string();
     let spawned = cmd
         .stdin(Stdio::null())
@@ -430,6 +442,29 @@ mod tests {
         let cmd = windows_command_shell(|_| false, None, "echo hi");
         assert_eq!(cmd.program, "cmd.exe");
         assert_eq!(cmd.args, ["/D", "/C", "echo hi"]);
+    }
+
+    #[test]
+    fn custom_browser_receives_validated_url_as_one_argument() {
+        let url = "https://example.com/a?x=1&y=2";
+        for os in ["linux", "macos", "windows"] {
+            let c = browser_command_with_override(os, url, Some("  custom browser  ")).unwrap();
+            assert_eq!(c.get_program(), "custom browser");
+            assert_eq!(
+                c.get_args().collect::<Vec<_>>(),
+                vec![std::ffi::OsStr::new(url)]
+            );
+            for empty in [None, Some(""), Some("   ")] {
+                let fallback = browser_command_with_override(os, url, empty).unwrap();
+                assert_eq!(
+                    fallback.get_program(),
+                    browser_command(os, url).unwrap().get_program()
+                );
+            }
+            for bad in ["file:///etc/passwd", "javascript:alert(1)", "--help"] {
+                assert!(browser_command_with_override(os, bad, Some("custom")).is_err());
+            }
+        }
     }
 
     #[test]

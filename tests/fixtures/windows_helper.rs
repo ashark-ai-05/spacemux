@@ -5,11 +5,14 @@ fn main() {
     let exe = std::env::current_exe().unwrap();
     let dir = exe.parent().unwrap();
     let name = exe.file_stem().unwrap().to_string_lossy();
-    if name.eq_ignore_ascii_case("cmd") {
-        let url = std::env::var("SPACEMUX_BROWSER_URL").expect("browser URL");
-        let args = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
-        assert!(args.contains("start"), "unexpected browser command: {args}");
-        std::fs::write(dir.parent().unwrap().join("opened"), format!("{url}\n")).unwrap();
+    if name.eq_ignore_ascii_case("browser") {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        assert_eq!(args.len(), 1, "unexpected browser arguments: {args:?}");
+        std::fs::write(
+            dir.parent().unwrap().join("opened"),
+            format!("{}\n", args[0]),
+        )
+        .unwrap();
         return;
     }
 

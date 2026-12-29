@@ -89,6 +89,13 @@ impl D {
 
     fn daemon_command(&self, listen: Option<&str>, extra: &[&str]) -> Command {
         let mut c = self.command();
+        #[cfg(windows)]
+        {
+            let browser = self.path("bin").join("browser.exe");
+            if browser.is_file() {
+                c.env("SPACEMUX_BROWSER", browser);
+            }
+        }
         c.arg("daemon");
         if let Some(addr) = listen {
             c.arg("--listen");
@@ -889,8 +896,9 @@ fn web_panes_preview_local_pages_and_detect_urls_and_ports() {
     let browser = format!("printf '%s\\n' \"$1\" > '{}'", opened.display());
     d.script("xdg-open", &browser);
     d.script("open", &browser);
+    // The daemon launcher forwards this helper through SPACEMUX_BROWSER.
     #[cfg(windows)]
-    windows_helper(&d, "cmd");
+    windows_helper(&d, "browser");
     d.start(None);
     d.rpc("new-session", json!({"name": "web"}));
     let shell = ids(&d.rpc("frame", json!({"session": "web"})))[0];

@@ -29,6 +29,7 @@ pub struct SharedScreen {
     pub last_output: Instant,
     pub exited: bool,
     pub exit_code: Option<u32>,
+    redraw: Option<(Instant, String)>,
 }
 
 impl SharedScreen {
@@ -44,7 +45,18 @@ impl SharedScreen {
             last_output: Instant::now(),
             exited: false,
             exit_code: None,
+            redraw: None,
         }
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn begin_redraw(&mut self) {
+        const WINDOW: Duration = Duration::from_secs(1);
+        let baseline = match self.redraw.take() {
+            Some((at, baseline)) if at.elapsed() < WINDOW => baseline,
+            _ => compact_text(&self.parser.screen().contents()),
+        };
+        self.redraw = Some((Instant::now(), baseline));
     }
 
     fn push(&mut self, bytes: &[u8]) {
@@ -56,8 +68,25 @@ impl SharedScreen {
             let drop = self.raw.len() - CAP;
             self.raw.drain(..drop);
         }
+        if let Some((at, baseline)) = self.redraw.as_ref() {
+            if at.elapsed() < Duration::from_secs(1) {
+                // ConPTY repaints the existing screen after a resize. A repaint,
+                // including a partial one, is not new output from the process.
+                let current = compact_text(&self.parser.screen().contents());
+                if baseline.contains(&current) {
+                    return;
+                }
+                self.redraw = None;
+            } else {
+                self.redraw = None;
+            }
+        }
         self.last_output = Instant::now();
     }
+}
+
+fn compact_text(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
 const CONPTY_CURSOR_QUERY: &[u8] = b"\x1b[6n";
@@ -277,6 +306,15 @@ impl PtyPane {
     pub fn resize(&mut self, rows: u16, cols: u16) {
         let rows = rows.max(1);
         let cols = cols.max(1);
+        #[cfg(windows)]
+        {
+            let size = self.master.get_size();
+            if !matches!(size, Ok(s) if s.rows == rows && s.cols == cols)
+                && let Ok(mut s) = self.screen.lock()
+            {
+                s.begin_redraw();
+            }
+        }
         let _ = self.master.resize(PtySize {
             rows,
             cols,
@@ -711,6 +749,34 @@ mod tests {
         let mut partial = ConPtyStartup::default();
         assert_eq!(partial.feed(b"\x1b["), (Vec::new(), false));
         assert_eq!(partial.finish(), b"\x1b[");
+    }
+
+    #[test]
+    fn resize_redraw_does_not_mark_idle_screen_active() {
+        let mut screen = SharedScreen::new(10, 80);
+        screen.push(b"finished work\r\n");
+        let old = Instant::now() - Duration::from_secs(5);
+        screen.last_output = old;
+
+        screen.begin_redraw();
+        screen.push(b"\x1b[2J");
+        screen.push(b"\x1b[Hfinished");
+        screen.push(b" work");
+        assert_eq!(screen.last_output, old);
+        assert!(screen.parser.screen().contents().contains("finished work"));
+
+        screen.push(b"\r\nnew output");
+        assert!(screen.last_output > old);
+
+        screen.last_output = old;
+        screen.redraw = Some((old, compact_text(&screen.parser.screen().contents())));
+        screen.push(b"\x1b[Hfinished work");
+        assert!(screen.last_output > old);
+
+        let mut normal = SharedScreen::new(10, 80);
+        normal.last_output = old;
+        normal.push(b"output");
+        assert!(normal.last_output > old);
     }
 
     #[test]
