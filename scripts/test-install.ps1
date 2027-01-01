@@ -15,7 +15,7 @@ $script:pass = 0
 
 function Ok([string]$Name) {
     $script:pass++
-    Write-Host "ok $script:pass - $Name"
+    Write-Output "ok $script:pass - $Name"
 }
 
 function Assert([bool]$Condition, [string]$Message) {
@@ -27,7 +27,7 @@ function Invoke-Installer([string[]]$InstallerArgs) {
     return @{ Code = $LASTEXITCODE; Output = $output }
 }
 
-function Copy-Assets([string]$Name) {
+function Copy-Asset([string]$Name) {
     $dir = Join-Path $work $Name
     New-Item -ItemType Directory -Path $dir | Out-Null
     Get-ChildItem -LiteralPath $AssetsDir -File | Copy-Item -Destination $dir
@@ -55,7 +55,7 @@ try {
     Ok 'reinstall over an existing binary'
 
     # 3. Tampered zip is rejected.
-    $bad = Copy-Assets 'bad'
+    $bad = Copy-Asset 'bad'
     [System.IO.File]::AppendAllText((Join-Path $bad $zip), 'tampered')
     $badBin = Join-Path $work 'bad-bin'
     $r = Invoke-Installer @('-FromDir', $bad, '-InstallDir', $badBin)
@@ -65,7 +65,7 @@ try {
     Ok 'rejects a tampered archive (bad hash) and installs nothing'
 
     # 4. Wrong recorded hash is rejected.
-    $wrong = Copy-Assets 'wrong'
+    $wrong = Copy-Asset 'wrong'
     $lines = Get-Content -LiteralPath (Join-Path $wrong 'SHA256SUMS') | ForEach-Object {
         if ($_ -match [regex]::Escape($zip)) { ('0' * 64) + '  ' + $zip } else { $_ }
     }
@@ -77,13 +77,13 @@ try {
     Ok 'rejects an archive whose recorded SHA256 differs'
 
     # 5. Missing SHA256SUMS is rejected.
-    $nosums = Copy-Assets 'nosums'
+    $nosums = Copy-Asset 'nosums'
     Remove-Item -LiteralPath (Join-Path $nosums 'SHA256SUMS')
     $r = Invoke-Installer @('-FromDir', $nosums, '-InstallDir', (Join-Path $work 'nosums-bin'))
     Assert ($r.Code -ne 0) 'install.ps1 must fail when SHA256SUMS is missing'
     Ok 'rejects a release without SHA256SUMS'
 
-    Write-Host "all $script:pass install tests passed"
+    Write-Output "all $script:pass install tests passed"
 }
 finally {
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue

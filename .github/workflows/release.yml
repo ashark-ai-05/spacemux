@@ -59,6 +59,8 @@ jobs:
             target: x86_64-unknown-linux-gnu
             bundles: appimage,deb
     runs-on: ${{ matrix.runner }}
+    env:
+      ARCH_NAME: ${{ matrix.arch }}
     defaults:
       run:
         shell: bash
@@ -158,18 +160,52 @@ jobs:
       - name: Package CLI archive
         run: sh scripts/package-cli.sh ${{ matrix.target }} ${{ matrix.os_name }} ${{ matrix.arch }} dist
 
-      - name: Smoke test packaged CLI
+      - name: Smoke test packaged CLI (Windows)
+        if: matrix.os_name == 'windows'
+        shell: pwsh
+        run: |
+          bash scripts/checksums.sh dist
+          if ($LASTEXITCODE -ne 0) { throw "checksums.sh failed" }
+          $archive = Get-ChildItem -Path dist -Filter 'spacemux-cli-*-windows-x86_64.zip' | Select-Object -First 1
+          if (-not $archive) { throw "Windows CLI zip not found in dist" }
+          $x = Join-Path $env:RUNNER_TEMP 'x'
+          Expand-Archive -LiteralPath $archive.FullName -DestinationPath $x -Force
+          $exe = Get-ChildItem -LiteralPath $x -Recurse -Filter 'spacemux.exe' | Select-Object -First 1
+          if (-not $exe) { throw "spacemux.exe not found inside $($archive.Name)" }
+          & $exe.FullName --version
+          if ($LASTEXITCODE -ne 0) { throw "packaged spacemux.exe --version failed" }
+
+      # Runs install.sh against this job's own archive. The Intel macOS build runs
+      # on an Apple Silicon runner, so install.sh (which picks the host CPU's
+      # archive) is exercised on the native macOS and Linux builds, and the
+      # cross-compiled Intel archive is unpacked and checked directly instead.
+      - name: Smoke test packaged CLI (macOS, Linux)
+        if: matrix.os_name != 'windows'
         run: |
           sh scripts/checksums.sh dist
           mkdir -p "$RUNNER_TEMP/assets"
           find dist -maxdepth 1 -type f -exec cp {} "$RUNNER_TEMP/assets/" \;
-          if [ "${{ matrix.os_name }}" = windows ]; then
-            archive=$(ls dist/spacemux-cli-*-windows-x86_64.zip)
-            mkdir -p "$RUNNER_TEMP/x" && unzip -q "$archive" -d "$RUNNER_TEMP/x"
-            "$(find "$RUNNER_TEMP/x" -name spacemux.exe)" --version
-          else
+          archive=$(find dist -maxdepth 1 -name 'spacemux-cli-*-$ARCH_NAME.tar.gz' | head -n 1)
+          [ -n "$archive" ] || { echo "CLI archive for $ARCH_NAME not found" >&2; exit 1; }
+          host_arch=$(uname -m)
+          case "$host_arch" in amd64) host_arch=x86_64 ;; arm64) host_arch=aarch64 ;; esac
+          if [ "$host_arch" = "$ARCH_NAME" ]; then
             sh scripts/install.sh --from-dir "$RUNNER_TEMP/assets" --dir "$RUNNER_TEMP/install-bin"
             "$RUNNER_TEMP/install-bin/spacemux" --version
+          else
+            echo "cross-compiled $ARCH_NAME archive on $host_arch host; checking contents without install.sh"
+            mkdir -p "$RUNNER_TEMP/x"
+            tar -xzf "$archive" -C "$RUNNER_TEMP/x"
+            bin=$(find "$RUNNER_TEMP/x" -type f -name spacemux | head -n 1)
+            [ -n "$bin" ] || { echo "spacemux not found inside $archive" >&2; exit 1; }
+            file "$bin"
+            case "$ARCH_NAME" in
+              x86_64) file "$bin" | grep -q 'x86_64' ;;
+              aarch64) file "$bin" | grep -q 'arm64' ;;
+            esac
+            if [ "$ARCH_NAME" = x86_64 ] && [ "$host_arch" = aarch64 ] && arch -x86_64 /usr/bin/true 2>/dev/null; then
+              arch -x86_64 "$bin" --version
+            fi
           fi
 
       - name: List outputs

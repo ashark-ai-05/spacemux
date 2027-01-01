@@ -40,15 +40,15 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
 
-function Stop-Install([string]$Message) {
+function Assert-InstallRequirement([string]$Message) {
     throw "install.ps1: error: $Message"
 }
 
 if ($Version) {
     if ($Version -notmatch '^v') { $Version = "v$Version" }
-    if ($Version -notmatch '^v[A-Za-z0-9._+-]+$') { Stop-Install "invalid version: $Version" }
+    if ($Version -notmatch '^v[A-Za-z0-9._+-]+$') { Assert-InstallRequirement "invalid version: $Version" }
 }
-if ($Repo -notmatch '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$') { Stop-Install "invalid repo: $Repo" }
+if ($Repo -notmatch '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$') { Assert-InstallRequirement "invalid repo: $Repo" }
 if (-not $InstallDir) {
     $InstallDir = Join-Path (Join-Path $env:LOCALAPPDATA 'Programs\spacemux') 'bin'
 }
@@ -59,7 +59,7 @@ $archName = switch ($env:PROCESSOR_ARCHITECTURE) {
     default { $env:PROCESSOR_ARCHITECTURE }
 }
 if ($archName -ne 'x86_64') {
-    Stop-Install "no prebuilt Windows $archName binaries yet; build from source: cargo install --git https://github.com/$Repo spacemux"
+    Assert-InstallRequirement "no prebuilt Windows $archName binaries yet; build from source: cargo install --git https://github.com/$Repo spacemux"
 }
 
 $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("spacemux-install-" + [System.Guid]::NewGuid().ToString('N'))
@@ -69,7 +69,7 @@ function Get-ReleaseFile([string]$Name) {
     $dest = Join-Path $tmp $Name
     if ($FromDir) {
         $src = Join-Path $FromDir $Name
-        if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { Stop-Install "$Name not found in $FromDir" }
+        if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { Assert-InstallRequirement "$Name not found in $FromDir" }
         Copy-Item -LiteralPath $src -Destination $dest
     }
     else {
@@ -84,13 +84,13 @@ function Get-ReleaseFile([string]$Name) {
             Invoke-WebRequest -Uri $url -OutFile $dest -UseBasicParsing
         }
         catch {
-            Stop-Install "download failed: $url (is there a published release?) $($_.Exception.Message)"
+            Assert-InstallRequirement "download failed: $url (is there a published release?) $($_.Exception.Message)"
         }
     }
     return $dest
 }
 
-function Read-Checksums([string]$Path) {
+function Read-Checksum([string]$Path) {
     $table = @{}
     foreach ($line in Get-Content -LiteralPath $Path) {
         if ($line -match '^([0-9A-Fa-f]{64})\s+\*?(.+?)\s*$') {
@@ -103,26 +103,26 @@ function Read-Checksums([string]$Path) {
 function Find-Asset([hashtable]$Table, [string]$Pattern) {
     $found = @($Table.Keys | Where-Object { $_ -match $Pattern })
     if ($found.Count -ne 1) {
-        Stop-Install "expected one release file matching $Pattern, found $($found.Count)"
+        Assert-InstallRequirement "expected one release file matching $Pattern, found $($found.Count)"
     }
     return $found[0]
 }
 
 function Assert-Checksum([hashtable]$Table, [string]$Name, [string]$Path) {
-    if (-not $Table.ContainsKey($Name)) { Stop-Install "no SHA256 entry for $Name in SHA256SUMS" }
+    if (-not $Table.ContainsKey($Name)) { Assert-InstallRequirement "no SHA256 entry for $Name in SHA256SUMS" }
     $expected = $Table[$Name]
     $actual = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($actual -ne $expected) {
-        Stop-Install "SHA256 mismatch for $($Name): expected $expected, got $actual. Refusing to install."
+        Assert-InstallRequirement "SHA256 mismatch for $($Name): expected $expected, got $actual. Refusing to install."
     }
-    Write-Host "verified $Name (sha256 $actual)"
+    Write-Output "verified $Name (sha256 $actual)"
 }
 
 try {
     if ($FromDir -and -not (Test-Path -LiteralPath $FromDir -PathType Container)) {
-        Stop-Install "-FromDir $FromDir is not a directory"
+        Assert-InstallRequirement "-FromDir $FromDir is not a directory"
     }
-    $sums = Read-Checksums (Get-ReleaseFile 'SHA256SUMS')
+    $sums = Read-Checksum (Get-ReleaseFile 'SHA256SUMS')
 
     $cliName = Find-Asset $sums "^spacemux-cli-[A-Za-z0-9._+-]+-windows-$archName\.zip$"
     $cliZip = Get-ReleaseFile $cliName
@@ -131,12 +131,12 @@ try {
     $extract = Join-Path $tmp 'cli'
     Expand-Archive -LiteralPath $cliZip -DestinationPath $extract -Force
     $cliExe = Get-ChildItem -LiteralPath $extract -Recurse -Filter 'spacemux.exe' | Select-Object -First 1
-    if (-not $cliExe) { Stop-Install "spacemux.exe not found inside $cliName" }
+    if (-not $cliExe) { Assert-InstallRequirement "spacemux.exe not found inside $cliName" }
 
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     $target = Join-Path $InstallDir 'spacemux.exe'
     Copy-Item -LiteralPath $cliExe.FullName -Destination $target -Force
-    Write-Host "installed $target"
+    Write-Output "installed $target"
     & $target --version
 
     if ($Desktop) {
@@ -144,8 +144,8 @@ try {
         $setup = Get-ReleaseFile $setupName
         Assert-Checksum $sums $setupName $setup
         $proc = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
-        if ($proc.ExitCode -ne 0) { Stop-Install "desktop installer exited with code $($proc.ExitCode)" }
-        Write-Host "installed the spacemux desktop app for this user"
+        if ($proc.ExitCode -ne 0) { Assert-InstallRequirement "desktop installer exited with code $($proc.ExitCode)" }
+        Write-Output "installed the spacemux desktop app for this user"
     }
 
     if (-not $NoPathUpdate) {
@@ -157,7 +157,7 @@ try {
         if (-not $present) {
             $newPath = (@($parts) + $InstallDir) -join ';'
             [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
-            Write-Host "added $InstallDir to your user PATH; open a new terminal to use it"
+            Write-Output "added $InstallDir to your user PATH; open a new terminal to use it"
         }
     }
     if (-not (($env:Path -split ';') | Where-Object { $_.TrimEnd('\') -ieq $InstallDir.TrimEnd('\') })) {
