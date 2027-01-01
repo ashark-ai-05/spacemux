@@ -12,7 +12,7 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -26,8 +26,8 @@ jobs:
       run:
         working-directory: desktop/ui
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
@@ -43,11 +43,11 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
@@ -68,3 +68,51 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --all-targets --locked -- -D warnings
           cargo test --locked
+
+  install-scripts:
+    name: install scripts
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Lint shell scripts
+        if: runner.os == 'Linux'
+        run: shellcheck scripts/install.sh scripts/test-install.sh scripts/package-cli.sh scripts/collect-bundles.sh scripts/checksums.sh packaging/render-manifests.sh
+      - name: Build release archives for this OS
+        run: |
+          case "$RUNNER_OS" in
+            Linux) sh scripts/package-cli.sh x86_64-unknown-linux-gnu linux x86_64 assets ;;
+            macOS)
+              host=$(rustc -vV | awk '/^host:/{ print $2 }')
+              case "$host" in
+                aarch64-*) sh scripts/package-cli.sh "$host" macos aarch64 assets ;;
+                *) sh scripts/package-cli.sh "$host" macos x86_64 assets ;;
+              esac
+              ;;
+            Windows) sh scripts/package-cli.sh x86_64-pc-windows-msvc windows x86_64 assets ;;
+          esac
+          sh scripts/checksums.sh assets
+          ls -la assets
+      - name: Test install.sh (macOS, Linux)
+        if: runner.os != 'Windows'
+        run: sh scripts/test-install.sh "$PWD/assets"
+      - name: Test install.ps1 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/test-install.ps1 -AssetsDir "$PWD/assets"
+      - name: PSScriptAnalyzer (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Install-Module PSScriptAnalyzer -Force -Scope CurrentUser
+          $results = @(Invoke-ScriptAnalyzer -Path ./scripts/install.ps1 -Severity Error,Warning)
+          $results += @(Invoke-ScriptAnalyzer -Path ./scripts/test-install.ps1 -Severity Error,Warning)
+          $results | Format-Table -AutoSize | Out-String | Write-Host
+          if ($results.Count -gt 0) { exit 1 }

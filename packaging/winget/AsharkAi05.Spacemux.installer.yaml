@@ -1,0 +1,16 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+# Winget installer manifest template. NOT SUBMITTED.
+PackageIdentifier: AsharkAi05.Spacemux
+PackageVersion: "@VERSION@"
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+  - RelativeFilePath: spacemux-cli-@VERSION@-windows-x86_64\spacemux.exe
+    PortableCommandAlias: spacemux
+Scope: user
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/ashark-ai-05/spacemux/releases/download/@TAG@/spacemux-cli-@VERSION@-windows-x86_64.zip
+    InstallerSha256: "@SHA_CLI_WINDOWS_X86_64@"
+ManifestType: installer
+ManifestVersion: 1.6.0

@@ -38,6 +38,126 @@ It runs inside an existing terminal and does not need a Wayland compositor, and 
 
 The daemon keeps sessions after every client disconnects. Each shell is a real pseudo-terminal. The client polls frames and sends keys, so more than one client can watch the same session.
 
+## Install
+
+### One command (CLI)
+
+macOS and Linux:
+
+~~~sh
+curl -fsSL https://raw.githubusercontent.com/ashark-ai-05/spacemux/main/scripts/install.sh | sh
+~~~
+
+Windows (PowerShell):
+
+~~~powershell
+irm https://raw.githubusercontent.com/ashark-ai-05/spacemux/main/scripts/install.ps1 | iex
+~~~
+
+Both scripts download the CLI archive for your OS and CPU from the latest
+GitHub Release, check its SHA256 against the release's `SHA256SUMS` file, and
+stop without installing anything if the check fails. They never use `sudo` or
+admin rights.
+
+- macOS and Linux install to `~/.local/bin`. Pick another directory with
+  `--dir DIR` or `SPACEMUX_INSTALL_DIR`.
+- Windows installs to `%LOCALAPPDATA%\Programs\spacemux\bin` and adds that
+  folder to your user PATH. Pick another directory with `-InstallDir DIR`.
+- Pin a release with `--version v0.1.0` (PowerShell: `-Version v0.1.0`).
+- Add `--desktop` (`-Desktop` on Windows) to also install the desktop app for
+  your user: the `.dmg` is copied to `~/Applications` on macOS, the
+  `.AppImage` goes next to the CLI on Linux, and the NSIS installer runs
+  silently per user on Windows.
+
+To pass options to the shell script, download it first:
+
+~~~sh
+curl -fsSL https://raw.githubusercontent.com/ashark-ai-05/spacemux/main/scripts/install.sh -o install.sh
+sh install.sh --desktop --dir "$HOME/bin"
+~~~
+
+Prebuilt CLI archives: Linux x86_64, macOS Apple Silicon (aarch64), macOS Intel
+(x86_64), Windows x86_64. On other platforms, build from source.
+
+These commands need a published GitHub Release. Until the first release is
+published, use `cargo install` below or build from source.
+
+### With cargo
+
+~~~sh
+cargo install --git https://github.com/ashark-ai-05/spacemux spacemux
+~~~
+
+To install a specific release tag, add `--tag v0.1.0` (or another tag). From a
+local checkout, `cargo install --path .` does the same.
+
+### Desktop app downloads
+
+Each release has desktop installers:
+
+| OS | Files |
+| --- | --- |
+| macOS (Apple Silicon and Intel) | `.dmg` |
+| Windows | `.msi`, NSIS setup `.exe` |
+| Linux | `.AppImage`, `.deb` |
+
+Check a download against `SHA256SUMS` from the same release:
+
+~~~sh
+sha256sum -c --ignore-missing SHA256SUMS      # Linux
+shasum -a 256 -c --ignore-missing SHA256SUMS  # macOS
+~~~
+
+~~~powershell
+Get-FileHash .\spacemux-desktop-0.1.0-windows-x86_64.msi   # compare with SHA256SUMS
+~~~
+
+### Unsigned builds
+
+Release builds are not code signed or notarized yet, so the operating system
+warns the first time you open a downloaded desktop app.
+
+- **macOS (Gatekeeper):** opening the app shows "cannot be opened because the
+  developer cannot be verified" or "Apple could not verify...". Open
+  **System Settings > Privacy & Security**, scroll down, and click
+  **Open Anyway** next to the spacemux message, then confirm. Or remove the
+  download quarantine flag:
+  `xattr -dr com.apple.quarantine /Applications/spacemux.app`.
+  If macOS says the app "is damaged", the same `xattr` command fixes it.
+- **Windows (SmartScreen):** "Windows protected your PC" appears. Click
+  **More info**, then **Run anyway**.
+- **Linux:** mark the AppImage executable with `chmod +x` before running it.
+  It needs FUSE 2 (`libfuse2` on Debian/Ubuntu); or run it with
+  `--appimage-extract-and-run`. The `.deb` installs with
+  `sudo apt install ./spacemux-desktop-<version>-linux-x86_64.deb`.
+
+The CLI binaries are plain executables and do not trigger these prompts, except
+that macOS may quarantine files downloaded by a browser. The install scripts use
+`curl`/`Invoke-WebRequest`, which do not set the quarantine flag.
+
+### Code signing (optional, not configured)
+
+The release workflow signs only when signing secrets exist in the repository;
+without them it builds unsigned and still succeeds.
+
+- macOS: `APPLE_CERTIFICATE` (base64 .p12), `APPLE_CERTIFICATE_PASSWORD`,
+  `APPLE_SIGNING_IDENTITY`, and for notarization `APPLE_ID`,
+  `APPLE_PASSWORD`, `APPLE_TEAM_ID`.
+- Windows: `WINDOWS_CERTIFICATE` (base64 .pfx) and
+  `WINDOWS_CERTIFICATE_PASSWORD`.
+
+### Release process
+
+`.github/workflows/release.yml` builds all installers and CLI archives when a
+`v*` tag is pushed, and creates a **draft** GitHub Release with the files
+attached. It never publishes the draft; publishing is a manual step for the
+repository owner. Running the workflow manually (`workflow_dispatch`) builds
+the same files and uploads them as workflow artifacts only. The tag must match
+the version in `Cargo.toml` (for example `v0.1.0`).
+
+Homebrew, Scoop and Winget manifests are prepared under [`packaging/`](packaging/README.md)
+but are not submitted to any package manager.
+
 ## Build
 
 ~~~sh
